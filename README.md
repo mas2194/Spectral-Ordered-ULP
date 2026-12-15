@@ -45,7 +45,6 @@ By combining **autograd-fused in-place backward updates**, **Dion3-style subsamp
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | BP + AdamW (FP32, best `lr=3e-3`) | 16.00 B/p | 4.00 B/p | 2.0471 | 1.7137 | 5.55 |
 | BP + Dion3-NorMuon (FP32, `f=0.5`) | 12.00 B/p | 4.00 B/p | 1.8007 | 1.4894 | 4.43 |
-| SR-ULP v1 + APOLLO (Autograd FP8) | 1.58 B/p | 0.00 B/p | 2.0775 | 1.8385 | 6.29 |
 | **SpecULP (`bf16` M, `f=0.5`, SR-ULP)** | **3.00 B/p** | **0.00 B/p** | **1.7891** | **1.4848** | **4.41** |
 | **SpecULP (`fp8` M, `f=0.5`, SR-ULP)** | **2.01 B/p** | **0.00 B/p** | **1.7713** | **1.4972** | **4.47** |
 | *Ablation: RTN (`bf16` M / `fp8` M)* | 3.00 / 2.01 B/p | 0.00 B/p | — | 1.5254 / 1.5563 | 4.60 / 4.74 |
