@@ -234,3 +234,92 @@ def test_triton_hardware_parity():
     d_tr = block16_fp8_dequant(q_tr, exp_i, block_size=16, out_dtype=torch.float32, backend="triton")
     d_to = block16_fp8_dequant(q_to, exp_i, block_size=16, out_dtype=torch.float32, backend="torch")
     assert torch.allclose(d_tr, d_to, atol=1e-5)
+
+
+def test_shared_layer_sequential_chain_rule_and_single_update():
+    """Calling the same SpecULPLinear multiple times in one step must preserve exact
+    chain-rule grad_x and apply exactly one weight update on the summed dW."""
+    torch.manual_seed(42)
+    layer = SpecULPLinear(64, 64, bias=False, moment_dtype="fp8", subsample_frac=0.5, quant_mode="sr_ulp")
+    layer.current_lr = 5e-2
+
+    # Reference standard nn.Linear with identical initial dequantized W^(t)
+    w_init = layer.dequantize_weight(out_dtype=torch.float32).clone()
+    ref = nn.Linear(64, 64, bias=False)
+    ref.weight.data.copy_(w_init)
+
+    # Clone of SpecULPLinear to verify exact single-update equivalence on summed dW
+    layer_single = SpecULPLinear(
+        64, 64, bias=False, moment_dtype="fp8", subsample_frac=0.5, quant_mode="sr_ulp", init_weight=w_init
+    )
+    layer_single.weight_fp8.copy_(layer.weight_fp8)
+    layer_single.scale_exp.copy_(layer.scale_exp)
+    layer_single.current_lr = 5e-2
+
+    x = torch.randn(3, 8, 64, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    # Sequential reuse (e.g. looped / recurrent layer): W called twice in one forward
+    y = layer(F.silu(layer(x)))
+    y_ref = ref(F.silu(ref(x_ref)))
+    assert torch.allclose(y, y_ref, atol=1e-5)
+
+    y.pow(2).mean().backward()
+    y_ref.pow(2).mean().backward()
+
+    # Exact chain rule: x.grad must match unmodified-W^(t) reference
+    assert x.grad is not None and x_ref.grad is not None
+    assert torch.allclose(x.grad, x_ref.grad, atol=1e-5)
+
+    # Exactly 1 update, 0 B persistent grad, clean internal counters
+    assert layer.step_idx == 1
+    assert layer._pending_backward == 0
+    assert layer._dw_accum is None
+    assert layer.persistent_memory_bytes()["grad"] == 0.0
+
+    # Updated weight must match applying a single update with ref.weight.grad (= dW1 + dW2)
+    layer_single.apply_inplace_update(ref.weight.grad.detach().float())
+    assert torch.equal(layer.weight_fp8.view(torch.uint8), layer_single.weight_fp8.view(torch.uint8))
+    assert torch.equal(layer.scale_exp, layer_single.scale_exp)
+
+
+def test_shared_layer_parallel_branches_and_checkpointing():
+    """Verify parallel reuse of the same SpecULPLinear and activation checkpointing."""
+    torch.manual_seed(99)
+    layer = SpecULPLinear(64, 64, bias=False, moment_dtype="fp8", subsample_frac=0.5)
+    layer.current_lr = 3e-2
+
+    w_init = layer.dequantize_weight(out_dtype=torch.float32).clone()
+    ref = nn.Linear(64, 64, bias=False)
+    ref.weight.data.copy_(w_init)
+
+    x1 = torch.randn(2, 6, 64, requires_grad=True)
+    x2 = torch.randn(2, 6, 64, requires_grad=True)
+    x1_ref = x1.detach().clone().requires_grad_(True)
+    x2_ref = x2.detach().clone().requires_grad_(True)
+
+    (layer(x1) + layer(x2)).pow(2).mean().backward()
+    (ref(x1_ref) + ref(x2_ref)).pow(2).mean().backward()
+
+    assert torch.allclose(x1.grad, x1_ref.grad, atol=1e-5)
+    assert torch.allclose(x2.grad, x2_ref.grad, atol=1e-5)
+    assert layer.step_idx == 1
+    assert layer.persistent_memory_bytes()["grad"] == 0.0
+
+    # Activation checkpointing on a single-use layer
+    from torch.utils.checkpoint import checkpoint
+
+    ck_layer = SpecULPLinear(64, 64, bias=False, moment_dtype="fp8", subsample_frac=0.5)
+    ck_layer.current_lr = 3e-2
+    ck_ref = nn.Linear(64, 64, bias=False)
+    ck_ref.weight.data.copy_(ck_layer.dequantize_weight(out_dtype=torch.float32))
+
+    xc = torch.randn(2, 6, 64, requires_grad=True)
+    xc_ref = xc.detach().clone().requires_grad_(True)
+    yc = checkpoint(lambda t: F.silu(ck_layer(t)), xc, use_reentrant=False)
+    yc.pow(2).mean().backward()
+    F.silu(ck_ref(xc_ref)).pow(2).mean().backward()
+
+    assert torch.allclose(xc.grad, xc_ref.grad, atol=1e-5)
+    assert ck_layer.step_idx == 1
+    assert ck_layer.persistent_memory_bytes()["grad"] == 0.0
