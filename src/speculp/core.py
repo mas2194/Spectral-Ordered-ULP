@@ -147,13 +147,28 @@ class _SpecULPMatmul(torch.autograd.Function):
         # 2. Optional 1D bias gradient
         grad_b = grad_out.reshape(-1, grad_out.shape[-1]).sum(dim=0) if ctx.has_bias else None
 
-        # 3. Compute transient dW, update FP8 weight in-place, and free dW immediately (0 B persistent grad)
+        # 3. Compute transient dW and update FP8 weight in-place only on the final
+        #    backward call for this layer in the step (preserves exact chain rule and
+        #    single-step update semantics when a layer is reused / weight-shared).
+        layer._pending_backward = max(layer._pending_backward - 1, 0)
         if layer.current_lr > 0.0:
             x_2d = x.reshape(-1, x.shape[-1]).float()
             go_2d = grad_out.reshape(-1, grad_out.shape[-1]).float()
             dw = go_2d.T @ x_2d
-            layer.apply_inplace_update(dw)
-            del dw
+            if layer._pending_backward > 0:
+                if layer._dw_accum is None:
+                    layer._dw_accum = dw
+                else:
+                    layer._dw_accum.add_(dw)
+                    del dw
+            else:
+                if layer._dw_accum is not None:
+                    dw = layer._dw_accum.add_(dw)
+                    layer._dw_accum = None
+                layer.apply_inplace_update(dw)
+                del dw
+        elif layer._pending_backward == 0:
+            layer._dw_accum = None
 
         return grad_x, None, grad_b, None
 
@@ -208,6 +223,8 @@ class SpecULPLinear(nn.Module):
         self.current_lr: float = 0.0
         self.step_idx: int = 0
         self.row_cursor: int = 0
+        self._pending_backward: int = 0
+        self._dw_accum: Tensor | None = None
 
         dev = (
             init_weight.device
@@ -324,6 +341,8 @@ class SpecULPLinear(nn.Module):
             if self.dummy_anchor.grad is None
             else int(self.dummy_anchor.grad.numel() * self.dummy_anchor.grad.element_size())
         )
+        if self._dw_accum is not None:
+            g_bytes += int(self._dw_accum.numel() * self._dw_accum.element_size())
         total = w_bytes + s_bytes + m_bytes + g_bytes
         n_params = max(self.in_features * self.out_features, 1)
         return {
@@ -335,8 +354,19 @@ class SpecULPLinear(nn.Module):
             "bytes_per_param": float(total) / float(n_params),
         }
 
+    def reset_backward_state(self) -> None:
+        """Reset pending backward call counter and any transient shared-layer dW buffer."""
+        self._pending_backward = 0
+        self._dw_accum = None
+
     def forward(self, x: Tensor) -> Tensor:
         if self.training and torch.is_grad_enabled():
+            # Avoid double-counting recomputed forwards during use_reentrant=False checkpointing
+            # (where forward() re-runs inside an active backward graph task with _pending_backward > 0).
+            graph_task_fn = getattr(torch._C, "_current_graph_task_id", None)
+            in_recompute = bool(graph_task_fn is not None and graph_task_fn() != -1 and self._pending_backward > 0)
+            if not in_recompute:
+                self._pending_backward += 1
             return _SpecULPMatmul.apply(x, self.dummy_anchor, self.bias, self)
         compute_dt = x.dtype if x.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float32
         w_f = self.dequantize_weight(out_dtype=compute_dt)
@@ -550,7 +580,9 @@ class SpecULPController:
                 pg["lr"] = float(lr_other)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
-        """Clear gradients for non-fused parameters (fused 2D layers always keep 0 B gradients)."""
+        """Clear gradients for non-fused parameters and reset fused-layer backward trackers."""
+        for fl in self.fused_layers:
+            fl.reset_backward_state()
         if self.opt_other is not None:
             self.opt_other.zero_grad(set_to_none=set_to_none)
 
